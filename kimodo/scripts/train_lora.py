@@ -61,7 +61,8 @@ def parse_args():
     p.add_argument("--fk_weight", type=float, default=5.0, help="gamma_7: FK(pred rotations) vs target joint positions (only with --loss official)")
     p.add_argument("--balanced", action="store_true", help="each batch = half style rows, half prior (style 0) rows")
     p.add_argument("--dim_weights", default="", help=".pt with 'weights' [D]: per-channel loss weights (focus on channels the style changes)")
-    p.add_argument("--constraints", default="", choices=["", "feet"], help="feet: train with the eval-time constraint mask (feet every 2 frames, root path + heading, full body on first/last frame), observed values from the natural twin")
+    p.add_argument("--constraints", default="", choices=["", "feet", "sparse"], help="feet: train with the eval-time constraint mask (feet every 2 frames, root path + heading, full body on first/last frame), observed values from the natural twin; sparse: full body first/last + root waypoint every --sparse_every frames (legs free)")
+    p.add_argument("--sparse_every", type=int, default=30, help="root waypoint spacing for --constraints sparse")
     p.add_argument("--constraint_dropout", type=float, default=0.1, help="rows trained without constraints (keeps the unconditional CFG branch sane)")
     return p.parse_args()
 
@@ -184,8 +185,9 @@ def constraint_columns(motion_rep, skeleton, npz):
     return {k: v.nonzero().squeeze(1) for k, v in (("root", root), ("foot", foot), ("fb", fb))}
 
 
-def constraint_mask(cols, pad, D, n_paired, rng, p_drop):
-    """[B, T, D] eval-style mask per row (root all frames, feet every 2nd frame, full body first + last); twins share it."""
+def constraint_mask(cols, pad, D, n_paired, rng, p_drop, mode="feet", every=30):
+    """[B, T, D] eval-style mask per row. feet: root all frames, feet every 2nd frame, full body first + last.
+    sparse: full body first + last, root waypoint every `every` frames (+ last). Twins share it."""
     B, T = pad.shape
     m = torch.zeros(B, T, D)
     for i in range(B):
@@ -194,8 +196,12 @@ def constraint_mask(cols, pad, D, n_paired, rng, p_drop):
         if rng.random() < p_drop:
             continue
         L = int(pad[i].sum())
-        m[i, :L, cols["root"]] = 1
-        m[i, torch.arange(0, L, 2)[:, None], cols["foot"][None, :]] = 1
+        if mode == "sparse":
+            wp = torch.unique(torch.cat([torch.arange(0, L, every), torch.tensor([L - 1])]))
+            m[i, wp[:, None], cols["root"][None, :]] = 1
+        else:
+            m[i, :L, cols["root"]] = 1
+            m[i, torch.arange(0, L, 2)[:, None], cols["foot"][None, :]] = 1
         m[i, torch.tensor([0, L - 1])[:, None], cols["fb"][None, :]] = 1
     return m
 
@@ -299,10 +305,11 @@ def main():
     log = open(os.path.join(args.out, "train.log"), "a")
 
     ccols = None
-    if args.constraints == "feet":
+    if args.constraints:
         ccols = constraint_columns(motion_rep, skeleton, json.load(open(args.manifest))["rows"][0]["npz"])
-        print(f"constraint-matched training: root {len(ccols['root'])} cols all frames, feet {len(ccols['foot'])} cols every 2nd frame, "
-              f"full body {len(ccols['fb'])} cols first/last frame, dropout {args.constraint_dropout}", flush=True)
+        what = (f"root {len(ccols['root'])} cols all frames, feet {len(ccols['foot'])} cols every 2nd frame" if args.constraints == "feet"
+                else f"root {len(ccols['root'])} cols every {args.sparse_every} frames, legs free")
+        print(f"constraint-matched training ({args.constraints}): {what}, full body {len(ccols['fb'])} cols first/last frame, dropout {args.constraint_dropout}", flush=True)
     dim_w = torch.load(args.dim_weights)["weights"].float().to(device) if args.dim_weights else None
     if dim_w is not None:
         dim_w = dim_w / dim_w.mean()                                         # keep the loss scale comparable
@@ -326,7 +333,7 @@ def main():
         xt = diffusion.q_sample(x0, t, noise)
         cmask = torch.zeros_like(x0)                                         # kinematic constraints: none, or the eval mask
         if ccols is not None:
-            cmask = constraint_mask(ccols, pad.cpu(), D, n_paired, rng, args.constraint_dropout).to(device)
+            cmask = constraint_mask(ccols, pad.cpu(), D, n_paired, rng, args.constraint_dropout, args.constraints, args.sparse_every).to(device)
         obs = x0.clone()
         if n_paired:
             obs[1:n_paired:2] = x0[0:n_paired:2]                             # style twin observes the NATURAL clip (as at eval)
