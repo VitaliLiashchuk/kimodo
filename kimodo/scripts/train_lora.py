@@ -61,7 +61,7 @@ def parse_args():
     p.add_argument("--fk_weight", type=float, default=5.0, help="gamma_7: FK(pred rotations) vs target joint positions (only with --loss official)")
     p.add_argument("--balanced", action="store_true", help="each batch = half style rows, half prior (style 0) rows")
     p.add_argument("--dim_weights", default="", help=".pt with 'weights' [D]: per-channel loss weights (focus on channels the style changes)")
-    p.add_argument("--constraints", default="", choices=["", "feet", "sparse"], help="feet: train with the eval-time constraint mask (feet every 2 frames, root path + heading, full body on first/last frame), observed values from the natural twin; sparse: full body first/last + root waypoint every --sparse_every frames (legs free)")
+    p.add_argument("--constraints", default="", choices=["", "feet", "sparse", "root"], help="feet: train with the eval-time constraint mask (feet every 2 frames, root path + heading, full body on first/last frame), observed values from the natural twin; sparse: full body first/last + root waypoint every --sparse_every frames (legs free); root: root path + heading on every frame + full body first/last, no feet (legs free: for styles that restyle the legs; end poses anchor the arms)")
     p.add_argument("--sparse_every", type=int, default=30, help="root waypoint spacing for --constraints sparse")
     p.add_argument("--constraint_dropout", type=float, default=0.1, help="rows trained without constraints (keeps the unconditional CFG branch sane)")
     return p.parse_args()
@@ -187,7 +187,7 @@ def constraint_columns(motion_rep, skeleton, npz):
 
 def constraint_mask(cols, pad, D, n_paired, rng, p_drop, mode="feet", every=30):
     """[B, T, D] eval-style mask per row. feet: root all frames, feet every 2nd frame, full body first + last.
-    sparse: full body first + last, root waypoint every `every` frames (+ last). Twins share it."""
+    sparse: full body first + last, root waypoint every `every` frames (+ last). root: root all frames + full body first + last, no feet. Twins share it."""
     B, T = pad.shape
     m = torch.zeros(B, T, D)
     for i in range(B):
@@ -196,7 +196,9 @@ def constraint_mask(cols, pad, D, n_paired, rng, p_drop, mode="feet", every=30):
         if rng.random() < p_drop:
             continue
         L = int(pad[i].sum())
-        if mode == "sparse":
+        if mode == "root":                                                   # root path + heading every frame + full body first/last (arm anchor), no feet
+            m[i, :L, cols["root"]] = 1
+        elif mode == "sparse":
             wp = torch.unique(torch.cat([torch.arange(0, L, every), torch.tensor([L - 1])]))
             m[i, wp[:, None], cols["root"][None, :]] = 1
         else:
@@ -307,9 +309,10 @@ def main():
     ccols = None
     if args.constraints:
         ccols = constraint_columns(motion_rep, skeleton, json.load(open(args.manifest))["rows"][0]["npz"])
-        what = (f"root {len(ccols['root'])} cols all frames, feet {len(ccols['foot'])} cols every 2nd frame" if args.constraints == "feet"
-                else f"root {len(ccols['root'])} cols every {args.sparse_every} frames, legs free")
-        print(f"constraint-matched training ({args.constraints}): {what}, full body {len(ccols['fb'])} cols first/last frame, dropout {args.constraint_dropout}", flush=True)
+        what = {"feet": f"root {len(ccols['root'])} cols all frames, feet {len(ccols['foot'])} cols every 2nd frame, full body {len(ccols['fb'])} cols first/last frame",
+                "sparse": f"root {len(ccols['root'])} cols every {args.sparse_every} frames, legs free, full body {len(ccols['fb'])} cols first/last frame",
+                "root": f"root {len(ccols['root'])} cols all frames, legs free, full body {len(ccols['fb'])} cols first/last frame"}[args.constraints]
+        print(f"constraint-matched training ({args.constraints}): {what}, dropout {args.constraint_dropout}", flush=True)
     dim_w = torch.load(args.dim_weights)["weights"].float().to(device) if args.dim_weights else None
     if dim_w is not None:
         dim_w = dim_w / dim_w.mean()                                         # keep the loss scale comparable
